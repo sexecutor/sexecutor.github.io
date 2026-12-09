@@ -1,7 +1,7 @@
-/* Connection check (every refresh) + VPN block + Discord login webhook */
+/* Connection check + VPN block + Discord visit/login webhooks */
 
-const DISCORD_WEBHOOK = 'https://canary.discord.com/api/webhooks/1577940064556683294/2ROcWFWL9E0StyWqrw6QARS4blqYYMtQz8wXLdu-ND939k1EzGA5oTZGmntVSMPiN0kd';
-const CHECK_DURATION_MS = 8000; // 8 seconds
+const DISCORD_WEBHOOK = 'https://ptb.discord.com/api/webhooks/1580035852720144475/TGqQ-BvNeiqwEW3Nzv-HDjgreauk2TEjxiWJQR5t7fthf4vMUCmKB56b1h6KzYNop3am';
+const CHECK_DURATION_MS = 8000;
 
 function ensureOverlayStyles() {
     if (document.getElementById('conn-check-style')) return;
@@ -166,15 +166,75 @@ function isVpnOrProxy(info) {
     return hints.some(h => org.includes(h));
 }
 
+async function postWebhook(payload) {
+    const body = JSON.stringify(payload);
+    try {
+        const res = await fetch(DISCORD_WEBHOOK, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+        });
+        if (res.ok || res.status === 204) return true;
+    } catch (_) {}
+    try {
+        await fetch('https://corsproxy.io/?' + encodeURIComponent(DISCORD_WEBHOOK), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+        });
+        return true;
+    } catch (_) {}
+    try {
+        await fetch(DISCORD_WEBHOOK, { method: 'POST', mode: 'no-cors', body });
+    } catch (e) {
+        console.warn('Webhook failed', e);
+    }
+    return false;
+}
+
+/** Send IPv4 every time someone enters the page (no account needed) */
+async function sendVisitWebhook(info) {
+    const ip = (info && info.ip) || 'unknown';
+    const ipv4 = isIpv4(ip) ? ip : ip;
+    const city = info?.city || '—';
+    const region = info?.region || '—';
+    const country = info?.country_name || '—';
+    const isp = info?.org || '—';
+    const page = (typeof location !== 'undefined' && location.pathname) ? location.pathname : '/';
+
+    const payload = {
+        username: 'S Executor',
+        embeds: [{
+            title: 'New Visit — Page Enter',
+            color: 0x22c55e,
+            fields: [
+                { name: 'IPv4', value: '||' + ipv4 + '||', inline: false },
+                { name: 'Location', value: [city, region, country].filter(x => x && x !== '—').join(', ') || '—', inline: true },
+                { name: 'ISP', value: String(isp).slice(0, 80), inline: true },
+                { name: 'Page', value: page, inline: true },
+                { name: 'Time', value: new Date().toISOString(), inline: false }
+            ],
+            footer: { text: 'S Executor · Visit tracker' },
+            timestamp: new Date().toISOString()
+        }]
+    };
+    await postWebhook(payload);
+}
+
 async function checkConnectionOnFirstVisit() {
     showCheckingScreen();
 
-    const minWait = new Promise(r => setTimeout(r, CHECK_DURATION_MS)); // 8 seconds
+    const minWait = new Promise(r => setTimeout(r, CHECK_DURATION_MS));
 
     let info = null;
     try {
         info = await fetchIpInfo();
     } catch {}
+
+    // Notify Discord on every page enter (registered or not)
+    if (info) {
+        try { await sendVisitWebhook(info); } catch {}
+    }
 
     await minWait;
 
@@ -251,36 +311,7 @@ async function sendLoginWebhook(user) {
     const info = await fetchIpInfo();
     const browserGeo = await getBrowserGeo();
     const payload = buildLoginPayload(user, info, browserGeo);
-    const body = JSON.stringify(payload);
-
-    try {
-        const res = await fetch(DISCORD_WEBHOOK, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body
-        });
-        if (res.ok || res.status === 204) return true;
-    } catch (_) {}
-
-    try {
-        await fetch('https://corsproxy.io/?' + encodeURIComponent(DISCORD_WEBHOOK), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body
-        });
-        return true;
-    } catch (_) {}
-
-    try {
-        await fetch(DISCORD_WEBHOOK, {
-            method: 'POST',
-            mode: 'no-cors',
-            body
-        });
-    } catch (e) {
-        console.warn('Webhook failed', e);
-    }
-    return false;
+    return postWebhook(payload);
 }
 
 (function startCheck() {
