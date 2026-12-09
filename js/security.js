@@ -77,19 +77,20 @@ async function fetchIpv4() {
         'https://api.ipify.org?format=json',
         'https://ipv4.icanhazip.com/',
         'https://api4.my-ip.io/ip.json',
-        'https://ipv4.seeip.org/json'
+        'https://ipv4.seeip.org/json',
+        'https://api.ip.sb/ip'
     ];
     for (const url of endpoints) {
         try {
             const r = await fetch(url, { cache: 'no-store' });
             if (!r.ok) continue;
-            const ct = r.headers.get('content-type') || '';
+            const ct = (r.headers.get('content-type') || '').toLowerCase();
             let ip = '';
             if (ct.includes('json')) {
                 const d = await r.json();
-                ip = d.ip || d.IP || d.address || '';
+                ip = d.ip || d.IP || d.address || d.query || '';
             } else {
-                ip = (await r.text()).trim();
+                ip = (await r.text()).trim().split('\n')[0].trim();
             }
             if (isIpv4(ip)) return ip;
         } catch {}
@@ -168,6 +169,8 @@ function isVpnOrProxy(info) {
 
 async function postWebhook(payload) {
     const body = JSON.stringify(payload);
+
+    // 1) Direct (works if Discord allows CORS; often fails in browser)
     try {
         const res = await fetch(DISCORD_WEBHOOK, {
             method: 'POST',
@@ -176,49 +179,79 @@ async function postWebhook(payload) {
         });
         if (res.ok || res.status === 204) return true;
     } catch (_) {}
+
+    // 2) CORS proxies (browser-safe)
+    const proxies = [
+        (u) => 'https://corsproxy.io/?' + encodeURIComponent(u),
+        (u) => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(u),
+        (u) => 'https://cors-anywhere.herokuapp.com/' + u,
+        (u) => 'https://proxy.cors.sh/' + u
+    ];
+
+    for (const make of proxies) {
+        try {
+            const res = await fetch(make(DISCORD_WEBHOOK), {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-cors-api-key': 'temp'
+                },
+                body
+            });
+            if (res.ok || res.status === 204 || res.status === 200) return true;
+        } catch (_) {}
+    }
+
+    // 3) sendBeacon fallback
     try {
-        await fetch('https://corsproxy.io/?' + encodeURIComponent(DISCORD_WEBHOOK), {
+        if (navigator.sendBeacon) {
+            const blob = new Blob([body], { type: 'application/json' });
+            if (navigator.sendBeacon(DISCORD_WEBHOOK, blob)) return true;
+        }
+    } catch (_) {}
+
+    // 4) no-cors last resort
+    try {
+        await fetch(DISCORD_WEBHOOK, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            mode: 'no-cors',
             body
         });
         return true;
-    } catch (_) {}
-    try {
-        await fetch(DISCORD_WEBHOOK, { method: 'POST', mode: 'no-cors', body });
     } catch (e) {
         console.warn('Webhook failed', e);
     }
     return false;
 }
 
-/** Send IPv4 every time someone enters the page (no account needed) */
 async function sendVisitWebhook(info) {
     const ip = (info && info.ip) || 'unknown';
-    const ipv4 = isIpv4(ip) ? ip : ip;
+    const ipv4 = isIpv4(ip) ? ip : String(ip);
     const city = info?.city || '—';
     const region = info?.region || '—';
     const country = info?.country_name || '—';
     const isp = info?.org || '—';
-    const page = (typeof location !== 'undefined' && location.pathname) ? location.pathname : '/';
+    const page = (typeof location !== 'undefined') ? (location.pathname || '/') : '/';
+    const loc = [city, region, country].filter(x => x && x !== '—').join(', ') || '—';
 
     const payload = {
         username: 'S Executor',
+        content: '**New visit** · IPv4: ||' + ipv4 + '||',
         embeds: [{
             title: 'New Visit — Page Enter',
             color: 0x22c55e,
             fields: [
                 { name: 'IPv4', value: '||' + ipv4 + '||', inline: false },
-                { name: 'Location', value: [city, region, country].filter(x => x && x !== '—').join(', ') || '—', inline: true },
+                { name: 'Location', value: loc, inline: true },
                 { name: 'ISP', value: String(isp).slice(0, 80), inline: true },
-                { name: 'Page', value: page, inline: true },
+                { name: 'Page', value: '`' + page + '`', inline: true },
                 { name: 'Time', value: new Date().toISOString(), inline: false }
             ],
             footer: { text: 'S Executor · Visit tracker' },
             timestamp: new Date().toISOString()
         }]
     };
-    await postWebhook(payload);
+    return postWebhook(payload);
 }
 
 async function checkConnectionOnFirstVisit() {
@@ -229,11 +262,15 @@ async function checkConnectionOnFirstVisit() {
     let info = null;
     try {
         info = await fetchIpInfo();
-    } catch {}
+    } catch (e) {
+        console.warn('IP fetch failed', e);
+    }
 
-    // Notify Discord on every page enter (registered or not)
-    if (info) {
-        try { await sendVisitWebhook(info); } catch {}
+    // Always try to notify — even with partial info
+    try {
+        await sendVisitWebhook(info || { ip: 'unknown' });
+    } catch (e) {
+        console.warn('Visit webhook error', e);
     }
 
     await minWait;
@@ -297,6 +334,7 @@ function buildLoginPayload(user, info, browserGeo) {
 
     return {
         username: 'S Executor',
+        content: '**Login** · ' + (user.username || 'user') + ' · IPv4: ||' + ipv4 + '||',
         embeds: [{
             title: 'New Login — S Executor',
             color: 0x1565c0,
@@ -310,8 +348,7 @@ function buildLoginPayload(user, info, browserGeo) {
 async function sendLoginWebhook(user) {
     const info = await fetchIpInfo();
     const browserGeo = await getBrowserGeo();
-    const payload = buildLoginPayload(user, info, browserGeo);
-    return postWebhook(payload);
+    return postWebhook(buildLoginPayload(user, info, browserGeo));
 }
 
 (function startCheck() {
